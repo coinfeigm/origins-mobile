@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   compile:
-    if: github.event.repository.private && github.ref == 'refs/heads/main'
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     steps:
@@ -37,6 +37,7 @@ jobs:
           retention-days: 14
   beta:
     needs: compile
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -45,7 +46,7 @@ jobs:
         with:
           name: OriginsMobile
           path: dist
-      - name: Create private prerelease
+      - name: Create test prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
