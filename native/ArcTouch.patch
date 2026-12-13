@@ -1,0 +1,353 @@
+diff --git a/include/addons/arc_touch.hpp b/include/addons/arc_touch.hpp
+new file mode 100644
+index 0000000..4cdb183
+--- /dev/null
++++ b/include/addons/arc_touch.hpp
+@@ -0,0 +1,60 @@
++#pragma once
++#include <string_view>
++#include <cstdint>
++
++namespace wowee::addons {
++// One request per physical release on its own HUD button. Editor handles have
++// different names. No action is available to timers or ordinary macro calls.
++struct ArcClick {
++    enum class Intent { None, Jump, Use };
++    Intent available = Intent::None;
++    void begin(std::string_view widget, std::string_view button) {
++        available = Intent::None;
++        if (button != "LeftButton") return;
++        if (widget == "ArcTouchKey15") available = Intent::Jump;
++        if (widget == "ArcTouchKey16") available = Intent::Use;
++    }
++    bool take(Intent requested) {
++        if (available != requested || requested == Intent::None) return false;
++        available = Intent::None;
++        return true;
++    }
++    void end() { available = Intent::None; }
++};
++
++// SDL gives its mouse to the first finger. Only claim another finger while
++// that first finger drives movement. No extra pointer for ordinary UI taps.
++struct ArcTap {
++    uint64_t primary = 0, finger = 0;
++    uint32_t key = 0;
++    bool canStart(uint64_t id, bool moving) {
++        if (!id) return false;
++        if (!primary) primary = id;
++        return moving && primary != id && !finger;
++    }
++    void claim(uint64_t id, uint32_t widget) { finger = id; key = widget; }
++    void motion(uint64_t id, uint32_t widget) {
++        if (id == finger && key != widget) key = 0;
++    }
++    uint32_t finish(uint64_t id, uint32_t widget) {
++        if (primary == id) primary = 0;
++        if (!id || finger != id) return 0;
++        const auto result = key == widget ? key : 0;
++        finger = key = 0;
++        return result;
++    }
++    static bool isKey(std::string_view name) {
++        constexpr std::string_view prefix = "ArcTouchKey";
++        if (!name.starts_with(prefix)) return false;
++        name.remove_prefix(prefix.size());
++        return (name.size() == 1 && name[0] >= '1' && name[0] <= '9') ||
++               (name.size() == 2 && name[0] == '1' && name[1] >= '0' && name[1] <= '7');
++    }
++};
++
++enum class ArcUse { None, Loot, Talk };
++inline ArcUse unitUse(bool dead, bool hostile, bool interactive) {
++    if (dead) return ArcUse::Loot;
++    return !hostile && interactive ? ArcUse::Talk : ArcUse::None;
++}
++}
+diff --git a/include/addons/lua_engine.hpp b/include/addons/lua_engine.hpp
+index cbdb203..edb21ff 100644
+--- a/include/addons/lua_engine.hpp
++++ b/include/addons/lua_engine.hpp
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ struct lua_State;
++union SDL_Event;
+ 
+ namespace wowee::game { class GameHandler; }
+ 
+@@ -184,6 +185,8 @@ public:
+     bool dispatchFrameKey(int sdlKeycode, bool down, int bindingKeycode = 0, int modifiers = -1);
+     /// Release the original script/frame recipients on focus loss or teardown.
+     void releaseInput();
++    bool arcTouchEvent(const SDL_Event&, int width, int height, bool moving);
++    void resetArcTap() { arcTap_ = {}; }
+ 
+     /// A typed character, for a frame that asked for the keyboard and is not an
+     /// edit box. OnChar is where a dialog reads digits: StackSplitFrame's own
+@@ -301,6 +304,7 @@ private:
+     std::unordered_map<std::string, HeldFrameKey> heldPadFrameKeys_;
+     game::GameHandler* gameHandler_ = nullptr;
+     LuaServices luaServices_;
++    ArcTap arcTap_;
+     LuaErrorCallback luaErrorCallback_;
+     /// Distinct Lua errors this session and how often each fired. A handler
+     /// that raises on every frame is one entry, not forty thousand.
+diff --git a/include/addons/lua_services.hpp b/include/addons/lua_services.hpp
+index 38e419b..e50338f 100644
+--- a/include/addons/lua_services.hpp
++++ b/include/addons/lua_services.hpp
+@@ -2,6 +2,7 @@
+ // Replaces Application::getInstance() calls in domain API files (§5.2).
+ #pragma once
+ 
++#include "addons/arc_touch.hpp"
+ #include <functional>
+ #include <cstdint>
+ #include <string>
+@@ -14,6 +15,8 @@ namespace wowee::game  { class ExpansionRegistry; }
+ namespace wowee::addons {
+ 
+ struct LuaServices {
++    ArcClick arcClick;
++    std::function<bool()> requestArcJump;
+     core::Window*            window            = nullptr;
+     audio::AudioCoordinator* audioCoordinator  = nullptr;
+     game::ExpansionRegistry* expansionRegistry = nullptr;
+diff --git a/include/rendering/camera_controller.hpp b/include/rendering/camera_controller.hpp
+index ba9a3f6..61117da 100644
+--- a/include/rendering/camera_controller.hpp
++++ b/include/rendering/camera_controller.hpp
+@@ -20,6 +20,7 @@ public:
+     CameraController(Camera* camera);
+ 
+     void update(float deltaTime);
++    void requestArcJump() { arcJumpPending_ = true; }
+     void processMouseMotion(const SDL_MouseMotionEvent& event);
+     void processMouseButton(const SDL_MouseButtonEvent& event);
+     void releaseMouseCapture();
+@@ -610,6 +611,7 @@ private:
+     bool hasLastGroundedPos_ = false;
+     static constexpr float GRAVITY = -30.0f;
+     static constexpr float JUMP_VELOCITY = 15.0f;
++    bool arcJumpPending_ = false;
+     float jumpBufferTimer = 0.0f;   // Time since space was pressed
+     float coyoteTimer = 0.0f;       // Time since last grounded
+     static constexpr float JUMP_BUFFER_TIME = 0.15f;  // 150ms input buffer
+diff --git a/src/addons/lua_action_api.cpp b/src/addons/lua_action_api.cpp
+index 5b190a6..e7f480b 100644
+--- a/src/addons/lua_action_api.cpp
++++ b/src/addons/lua_action_api.cpp
+@@ -1784,6 +1784,32 @@ static int lua_ClearOverrideBindings(lua_State* L) { (void)L; return 0; }
+ 
+ // Frame methods: SetPoint, SetSize, SetWidth, SetHeight, GetWidth, GetHeight, GetCenter, SetAlpha, GetAlpha
+ 
++// Target only. Never choose a nearby object or initiate an attack on a USE tap.
++static bool arcUseTarget(lua_State* L) {
++    auto* svc = getLuaServices(L);
++    if (!svc || !svc->arcClick.take(ArcClick::Intent::Use)) return false;
++    auto* gh = getGameHandler(L);
++    if (!gh || !gh->isInWorld()) return false;
++    auto target = gh->getTarget();
++    if (!target) return false;
++    auto guid = target->getGuid();
++    if (target->getType() == game::ObjectType::GAMEOBJECT) {
++        auto obj = std::static_pointer_cast<game::GameObject>(target);
++        auto* info = gh->getCachedGameObjectInfo(obj->getEntry());
++        if (!info || info->type == 7) return false;
++        gh->interactWithGameObject(guid);
++        return true;
++    }
++    if (target->getType() != game::ObjectType::UNIT) return false;
++    auto unit = std::static_pointer_cast<game::Unit>(target);
++    switch (unitUse(unit->getHealth() == 0 && unit->getMaxHealth() > 0,
++                    unit->isHostile(), unit->isInteractable())) {
++        case ArcUse::Loot: gh->lootTarget(guid); return true;
++        case ArcUse::Talk: gh->interactWithNpc(guid); return true;
++        default: return false;
++    }
++}
++
+ void registerActionLuaAPI(lua_State* L) {
+     seedBindingDefaults();
+     static const struct { const char* name; lua_CFunction func; } api[] = {
+@@ -1825,6 +1851,16 @@ void registerActionLuaAPI(lua_State* L) {
+                 {"GetActionInfo",       lua_GetActionInfo},
+                 {"GetActionCount",      lua_GetActionCount},
+                 {"GetActionCooldown",   lua_GetActionCooldown},
++                {"ArcTouchJump", [](lua_State* L) -> int {
++                    auto* svc = getLuaServices(L);
++                    lua_pushboolean(L, svc && svc->arcClick.take(ArcClick::Intent::Jump)
++                        && svc->requestArcJump && svc->requestArcJump());
++                    return 1;
++                }},
++                {"ArcTouchUseTarget", [](lua_State* L) -> int {
++                    lua_pushboolean(L, arcUseTarget(L));
++                    return 1;
++                }},
+                 {"UseAction",           lua_UseAction},
+                 {"PickupAction",        lua_PickupAction},
+                 {"PlaceAction",         lua_PlaceAction},
+diff --git a/src/addons/lua_engine.cpp b/src/addons/lua_engine.cpp
+index 3838cd9..971553a 100644
+--- a/src/addons/lua_engine.cpp
++++ b/src/addons/lua_engine.cpp
+@@ -10382,7 +10382,56 @@ bool LuaEngine::dispatchFrameKey(int sdlKeycode, bool down, int bindingKeycode,
+     return recipient.consumed;
+ }
+ 
++bool LuaEngine::arcTouchEvent(const SDL_Event& e, int width, int height, bool moving) {
++    if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
++        resetArcTap();
++        return false;
++    }
++    if (e.type != SDL_EVENT_FINGER_DOWN && e.type != SDL_EVENT_FINGER_UP &&
++        e.type != SDL_EVENT_FINGER_MOTION && e.type != SDL_EVENT_FINGER_CANCELED) return false;
++    const auto id = e.tfinger.fingerID;
++    if (e.type == SDL_EVENT_FINGER_CANCELED) {
++        arcTap_.finish(id, 0);
++        return false;
++    }
++    if (e.type == SDL_EVENT_FINGER_DOWN) {
++        if (!arcTap_.canStart(id, moving)) return false;
++    } else if (!id || arcTap_.finger != id) {
++        if (e.type == SDL_EVENT_FINGER_UP) arcTap_.finish(id, 0);
++        return false;
++    }
++    constexpr auto button = "LeftButton";
++    uint32_t hit = 0;
++    if (L_ && width > 0 && height > 0 && sLastScreenH_ > 0 && !editBoxHasFocus()) {
++        float x = width * e.tfinger.x, y = height * e.tfinger.y;
++        ui::mouseToTreeSpace(x, y, sLastScreenH_, widgets_.uiScale());
++        const auto owner = clickOwnerOf(widgets_.hitTest(x, y), button);
++        if (const auto* w = widgets_.get(owner); w && w->enabled &&
++            ArcTap::isKey(w->name) && frameAcceptsClick(owner, button)) hit = owner;
++    }
++    if (e.type == SDL_EVENT_FINGER_DOWN) {
++        if (!hit) return false;
++        arcTap_.claim(id, hit);
++    } else if (e.type == SDL_EVENT_FINGER_MOTION) {
++        arcTap_.motion(id, hit);
++    } else if (const auto wid = arcTap_.finish(id, hit)) {
++        auto& click = wowee::addons::currentClickButton();
++        const auto previous = click;
++        click = button;
++        callFrameScript(wid, "PreClick", button);
++        if (const auto* w = widgets_.get(wid); w && w->enabled) {
++            luaServices_.arcClick.begin(w->name, button);
++            callFrameScript(wid, "OnClick", button);
++            luaServices_.arcClick.end();
++            callFrameScript(wid, "PostClick", button);
++        }
++        click = previous;
++    }
++    return true;
++}
++
+ void LuaEngine::releaseInput() {
++    resetArcTap();
+     auto bindings = std::move(heldBindings_);
+     auto frames = std::move(heldFrameKeys_);
+     auto pads = std::move(heldPadFrameKeys_);
+@@ -11657,7 +11706,10 @@ void LuaEngine::dispatchMouse(float x, float y, float screenH, MouseButtons butt
+                         cb->checked = !cb->checked;
+                     }
+                     callFrameScript(pressedWid_[i], "PreClick", b.name);
++                    if (const auto* widget = widgets_.get(pressedWid_[i]); widget && widget->enabled)
++                        luaServices_.arcClick.begin(widget->name, b.name);
+                     callFrameScript(pressedWid_[i], "OnClick", b.name);
++                    luaServices_.arcClick.end();
+                     callFrameScript(pressedWid_[i], "PostClick", b.name);
+ 
+                     // A second click on the same frame, soon enough after the
+diff --git a/src/core/application.cpp b/src/core/application.cpp
+index 6e5437a..f64e2c7 100644
+--- a/src/core/application.cpp
++++ b/src/core/application.cpp
+@@ -533,6 +533,12 @@ bool Application::initialize() {
+                 return engine != nullptr && engine->editBoxHasFocus();
+             });
+         addons::LuaServices luaSvc;
++        luaSvc.requestArcJump = [this]() {
++            auto* camera = renderer ? renderer->getCameraController() : nullptr;
++            if (!camera || !gameHandler || !gameHandler->isInWorld()) return false;
++            camera->requestArcJump();
++            return true;
++        };
+         luaSvc.window            = window.get();
+         luaSvc.audioCoordinator  = audioCoordinator_.get();
+         luaSvc.expansionRegistry = expansionRegistry_.get();
+@@ -1511,7 +1517,10 @@ void Application::run() {
+                 if (window && SDL_GetWindowSafeArea(window->getSDLWindow(), &safe)) {
+                     ui::touchControls().setSafeArea(safe);
+                 }
+-                ui::touchControls().handleEvent(event, tw, th);
++                auto* lua = addonManager_ && addonsLoaded_ && state == AppState::IN_GAME
++                    ? addonManager_->getLuaEngine() : nullptr;
++                if (!lua || !lua->arcTouchEvent(event, tw, th, ui::touchControls().isStickHeld()))
++                    ui::touchControls().handleEvent(event, tw, th);
+             }
+ 
+             // A fold, a rotation or a move to another display changes what the
+@@ -1529,6 +1538,8 @@ void Application::run() {
+                 }
+                 if (uiManager) uiManager->refreshInterfaceScale();
+                 ui::touchControls().displayChanged();
++                if (addonManager_ && addonManager_->getLuaEngine())
++                    addonManager_->getLuaEngine()->resetArcTap();
+             }
+ 
+             // The activity going to the background takes the native window with
+diff --git a/src/rendering/camera_controller.cpp b/src/rendering/camera_controller.cpp
+index 777902b..152b076 100644
+--- a/src/rendering/camera_controller.cpp
++++ b/src/rendering/camera_controller.cpp
+@@ -2713,6 +2713,9 @@ void CameraController::updateFreeFlyCamera(float /*deltaTime*/, FrameInput& f) {
+ }
+ 
+ void CameraController::update(float deltaTime) {
++    // Consume before any early exit, including taxi and disabled camera frames.
++    const bool arcJump = arcJumpPending_;
++    arcJumpPending_ = false;
+     if (!enabled || !camera) {
+         return;
+     }
+@@ -2820,7 +2823,7 @@ void CameraController::update(float deltaTime) {
+     bool ctrlDown = !uiWantsKeyboard && (input.isKeyPressed(SDL_SCANCODE_LCTRL) || input.isKeyPressed(SDL_SCANCODE_RCTRL));
+     // Ctrl temporarily forces walking without changing the bindable toggle.
+     const bool walking = walking_ || ctrlDown;
+-    bool nowJump = !uiWantsKeyboard && !sitting && !movementSuppressed && bindings.isCommandPressed("JUMP");
++    bool nowJump = !uiWantsKeyboard && !sitting && !movementSuppressed && (arcJump || bindings.isCommandPressed("JUMP"));
+     // Swimming and flying need the held state, not the press edge: on land
+     // space is a one-shot jump, but in water and in the air it is continuous
+     // ascent, and an edge gave a single impulse that then bled away - or, in
+@@ -3423,6 +3426,7 @@ void CameraController::resetAngles() {
+ }
+ 
+ void CameraController::reset() {
++    arcJumpPending_ = false;
+     if (!camera) {
+         return;
+     }
+diff --git a/src/ui/touch_controls.cpp b/src/ui/touch_controls.cpp
+index 4112c49..4f83340 100644
+--- a/src/ui/touch_controls.cpp
++++ b/src/ui/touch_controls.cpp
+@@ -59,7 +59,7 @@ void TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int win
+     }
+     if (!inWorld_) return;
+     if (event.type != SDL_EVENT_FINGER_DOWN && event.type != SDL_EVENT_FINGER_MOTION &&
+-        event.type != SDL_EVENT_FINGER_UP) {
++        event.type != SDL_EVENT_FINGER_UP && event.type != SDL_EVENT_FINGER_CANCELED) {
+         return;
+     }
+ 
+@@ -137,7 +137,7 @@ void TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int win
+         return;
+     }
+ 
+-    if (event.type == SDL_EVENT_FINGER_UP) {
++    if (event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED) {
+         if (id == stickCandidate_) {
+             stickCandidate_ = kNoFinger;
+             return;

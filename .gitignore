@@ -1,0 +1,13 @@
+*.origins
+*.partial
+*.apk
+*.jks
+*.keystore
+*.pem
+*.env
+local.properties
+.gradle/
+build/
+Data/
+WTF/
+*.MPQ

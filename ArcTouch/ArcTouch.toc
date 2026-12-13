@@ -1,0 +1,5 @@
+## Interface: 30300
+## Title: ArcTouch
+## Notes: Touch controls, unit meters and layout editor for WotLK
+## SavedVariables: ArcTouchPrefs
+ArcTouch.lua

@@ -1,0 +1,57 @@
+name: Origins Android beta
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: origins-beta
+  cancel-in-progress: false
+jobs:
+  compile:
+    if: github.event.repository.private && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare pinned engine and run tests
+        run: bash tools/prepare.sh
+      - name: Provision Android tools on the runner
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" "platforms;android-34" "build-tools;34.0.0"
+          test -e "$ANDROID_HOME/ndk/28.2.13676358/source.properties"
+      - name: Compile ARM64 and verify APK
+        run: bash tools/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OriginsMobile
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+  beta:
+    needs: compile
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: OriginsMobile
+          path: dist
+      - name: Create private prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          gh release create "beta-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" --prerelease --target "$GITHUB_SHA" \
+            --title "Origins Mobile • Beta $GITHUB_RUN_NUMBER" \
+            --notes "ARM64 Android 13+. Choose your private Origins-WotLK.origins file on first launch. Test signing only. A different build may require a fresh install." \
+            OriginsMobile-arm64.apk SHA256SUMS
