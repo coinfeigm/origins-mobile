@@ -49,3 +49,10 @@ end=s.index('    // ---- server, expansion, assets',start)
 s=s[:start]+'''    advancedOpen_ = false;
 '''+s[end:]
 auth.write_text(s)
+
+# Shared CI IP addresses can hit Maven Central's request limit. Use Google's
+# Maven Central mirror for plugins and libraries, retaining upstream fallback.
+settings=engine/'android/settings.gradle'
+text=settings.read_text()
+assert text.count('mavenCentral()') == 2
+settings.write_text(text.replace('mavenCentral()', "maven { url = uri('https://maven-central.storage-download.googleapis.com/maven2/') }; mavenCentral()"))

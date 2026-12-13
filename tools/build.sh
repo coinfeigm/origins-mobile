@@ -7,7 +7,15 @@ export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
 export CMAKE_BUILD_PARALLEL_LEVEL=3
 tools/build-android-deps.sh arm64-v8a
 cd android
-./gradlew :app:assembleRelease --no-daemon --max-workers=3
+log="$RUNNER_TEMP/gradle.log"
+for attempt in 1 2 3; do
+  if ./gradlew :app:assembleRelease --no-daemon --max-workers=3 2>&1 | tee "$log"; then break; fi
+  if [[ $attempt -eq 3 ]] || ! grep -Eq 'Received status code (429|50[0234])|Connection timed out|Read timed out' "$log"; then
+    grep -E 'error:|CMake Error|^> |^FAILURE:|^Execution failed' "$log" | head -n 6 | cut -c1-400 | sed 's/^/::error::/' || true
+    exit 1
+  fi
+  sleep $((attempt * 30))
+done
 apk="$out/OriginsMobile-arm64.apk"
 cp app/build/outputs/apk/release/app-release.apk "$apk"
 bt="$ANDROID_HOME/build-tools/34.0.0"
